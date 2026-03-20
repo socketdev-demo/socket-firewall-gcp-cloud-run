@@ -1,0 +1,46 @@
+project_id = "my-gcp-project"
+region     = "us-central1"
+
+# Socket API token (pass via TF_VAR_socket_api_token env var instead of committing)
+# socket_api_token = ""
+
+socket_fail_open = false
+
+# Path-based: load with -var="socket_yml_content=$(cat socket.yml)"
+# socket_yml_content = ""
+
+# SSL certs: load with -var="ssl_cert=$(cat server-cert.pem)" -var="ssl_key=$(cat server-key.pem)"
+# ssl_cert = ""
+# ssl_key  = ""
+
+firewall_image = "socketdev/socket-registry-firewall:latest"
+
+min_instances = 1
+max_instances = 5
+cpu           = "1"
+memory        = "512Mi"
+
+# Networking: use ONE of these approaches
+#
+# Option A: Serverless VPC Access connector (existing)
+# vpc_connector_name = "projects/my-gcp-project/locations/us-central1/connectors/my-connector"
+#
+# Option B: Direct VPC egress
+# vpc_network = "projects/my-gcp-project/global/networks/my-vpc"
+# vpc_subnet  = "projects/my-gcp-project/regions/us-central1/subnetworks/my-subnet"
+
+# Redis (optional, for caching)
+redis_enabled = false
+# redis_host  = "10.0.0.5"
+# redis_port  = 6379
+
+# IAM: who can invoke this service
+invoker_members = [
+  # "serviceAccount:my-sa@my-gcp-project.iam.gserviceaccount.com",
+  # "group:developers@example.com",
+]
+
+labels = {
+  team        = "engineering"
+  environment = "production"
+}
