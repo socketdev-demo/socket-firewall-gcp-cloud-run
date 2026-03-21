@@ -4,10 +4,19 @@ region     = "us-central1"
 # Socket API token (pass via TF_VAR_socket_api_token env var instead of committing)
 # socket_api_token = ""
 
-socket_fail_open = false
+# Hostname clients use to reach the firewall.
+# After first deploy, set to the URL from terraform output, or use your custom DNS name.
+domain = "registry.company.com"
 
-# Path-based: load with -var="socket_yml_content=$(cat socket.yml)"
-# socket_yml_content = ""
+# Registries to proxy (default: npm only)
+# Each entry creates a path-based route: /npm, /pypi, etc.
+registries = {
+  npm = "https://registry.npmjs.org"
+  # pypi  = "https://pypi.org"
+  # maven = "https://repo1.maven.org/maven2"
+}
+
+socket_fail_open = true
 
 # SSL certs: load with -var="ssl_cert=$(cat server-cert.pem)" -var="ssl_key=$(cat server-key.pem)"
 # ssl_cert = ""
@@ -29,7 +38,7 @@ memory        = "512Mi"
 # vpc_network = "projects/my-gcp-project/global/networks/my-vpc"
 # vpc_subnet  = "projects/my-gcp-project/regions/us-central1/subnetworks/my-subnet"
 
-# Redis (optional, for caching)
+# Redis (optional)
 redis_enabled = false
 # redis_host  = "10.0.0.5"
 # redis_port  = 6379

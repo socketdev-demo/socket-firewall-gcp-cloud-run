@@ -29,11 +29,6 @@ variable "socket_api_token" {
   sensitive   = true
 }
 
-variable "socket_yml_content" {
-  description = "Contents of socket.yml configuration file"
-  type        = string
-}
-
 variable "ssl_cert" {
   description = "PEM-encoded SSL certificate"
   type        = string
@@ -47,6 +42,19 @@ variable "ssl_key" {
 }
 
 # ── Firewall config ─────────────────────────────────────────────────
+
+variable "registries" {
+  description = "Map of registry name to upstream URL. Each entry creates a path-based route (e.g., npm = https://registry.npmjs.org creates /npm)."
+  type        = map(string)
+  default = {
+    npm = "https://registry.npmjs.org"
+  }
+}
+
+variable "domain" {
+  description = "Hostname for path-based routing (e.g., registry.company.com). Use the URL from the first deploy or your custom DNS name."
+  type        = string
+}
 
 variable "socket_fail_open" {
   description = "If true, allow requests when Socket API is unreachable"

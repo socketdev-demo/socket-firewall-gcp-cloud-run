@@ -25,6 +25,35 @@ locals {
 
   use_vpc_connector = var.vpc_connector_name != ""
   use_direct_vpc    = !local.use_vpc_connector && var.vpc_network != ""
+
+  routes = [for name, upstream in var.registries : {
+    path     = "/${name}"
+    upstream = upstream
+    registry = name
+  }]
+
+  socket_yml = yamlencode({
+    ports = {
+      http  = 8080
+      https = 8443
+    }
+    socket = {
+      api_url   = "https://api.socket.dev"
+      fail_open = var.socket_fail_open
+    }
+    cache = {
+      ttl = 600
+    }
+    ssl = {
+      cert = "/etc/nginx/ssl/cert/server-cert.pem"
+      key  = "/etc/nginx/ssl/key/server-key.pem"
+    }
+    path_routing = {
+      enabled = true
+      domain  = "${var.domain} localhost"
+      routes  = local.routes
+    }
+  })
 }
 
 # ── Secret Manager secrets ───────────────────────────────────────────
@@ -54,7 +83,7 @@ resource "google_secret_manager_secret" "socket_yml" {
 
 resource "google_secret_manager_secret_version" "socket_yml" {
   secret      = google_secret_manager_secret.socket_yml.id
-  secret_data = var.socket_yml_content
+  secret_data = local.socket_yml
 }
 
 resource "google_secret_manager_secret" "ssl_cert" {
@@ -207,11 +236,6 @@ resource "google_cloud_run_v2_service" "firewall" {
       env {
         name  = "CONFIG_FILE"
         value = "/app/socket-yml/socket.yml"
-      }
-
-      env {
-        name  = "SOCKET_FAIL_OPEN"
-        value = tostring(var.socket_fail_open)
       }
 
       env {
