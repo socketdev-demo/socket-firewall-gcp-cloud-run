@@ -6,12 +6,25 @@ terraform {
       source  = "hashicorp/google"
       version = "~> 5.0"
     }
+    google-beta = {
+      source  = "hashicorp/google-beta"
+      version = "~> 5.0"
+    }
   }
 }
 
 provider "google" {
   project = var.project_id
   region  = var.region
+}
+
+provider "google-beta" {
+  project = var.project_id
+  region  = var.region
+}
+
+data "google_project" "this" {
+  project_id = var.project_id
 }
 
 locals {
@@ -26,34 +39,61 @@ locals {
   use_vpc_connector = var.vpc_connector_name != ""
   use_direct_vpc    = !local.use_vpc_connector && var.vpc_network != ""
 
+  # Bring-your-own SSL cert is optional. Without one, the firewall image's
+  # bundled certificate serves the (unused-behind-Cloud-Run) HTTPS listener.
+  use_byo_cert = var.ssl_cert != "" && var.ssl_key != ""
+
+  # Service account the revision runs as. Secret volumes and secret env vars
+  # are resolved with this identity, so it needs secretAccessor below.
+  runtime_service_account = var.service_account != "" ? var.service_account : "${data.google_project.this.number}-compute@developer.gserviceaccount.com"
+
   routes = [for name, upstream in var.registries : {
     path     = "/${name}"
     upstream = upstream
     registry = name
   }]
 
-  socket_yml = yamlencode({
-    ports = {
-      http  = 8080
-      https = 8443
-    }
-    socket = {
-      api_url   = "https://api.socket.dev"
-      fail_open = var.socket_fail_open
-    }
-    cache = {
-      ttl = 600
-    }
-    ssl = {
-      cert = "/etc/nginx/ssl/cert/server-cert.pem"
-      key  = "/etc/nginx/ssl/key/server-key.pem"
-    }
-    path_routing = {
-      enabled = true
-      domain  = "${var.domain} localhost"
-      routes  = local.routes
-    }
-  })
+  socket_yml = yamlencode(merge(
+    {
+      ports = {
+        http  = 8080
+        https = 8443
+      }
+      socket = {
+        api_url   = "https://api.socket.dev"
+        fail_open = var.socket_fail_open
+      }
+      cache = {
+        ttl = 600
+      }
+      path_routing = {
+        enabled = true
+        # Must be a single hostname. Multiple space-separated tokens corrupt
+        # the URLs the firewall rewrites into npm metadata responses.
+        domain = var.domain
+        routes = local.routes
+      }
+    },
+    local.use_byo_cert ? {
+      ssl = {
+        cert = "/etc/nginx/ssl/cert/server-cert.pem"
+        key  = "/etc/nginx/ssl/key/server-key.pem"
+      }
+    } : {},
+    var.webhook_url != "" ? {
+      webhook = merge(
+        {
+          enabled    = true
+          url        = var.webhook_url
+          on_block   = true
+          on_warn    = false
+          on_monitor = false
+          on_ignore  = false
+        },
+        var.webhook_auth_header != "" ? { auth_header = var.webhook_auth_header } : {},
+      )
+    } : {},
+  ))
 }
 
 # ── Secret Manager secrets ───────────────────────────────────────────
@@ -87,6 +127,7 @@ resource "google_secret_manager_secret_version" "socket_yml" {
 }
 
 resource "google_secret_manager_secret" "ssl_cert" {
+  count     = local.use_byo_cert ? 1 : 0
   secret_id = "${var.service_name}-ssl-cert"
   labels    = local.labels
 
@@ -96,11 +137,13 @@ resource "google_secret_manager_secret" "ssl_cert" {
 }
 
 resource "google_secret_manager_secret_version" "ssl_cert" {
-  secret      = google_secret_manager_secret.ssl_cert.id
+  count       = local.use_byo_cert ? 1 : 0
+  secret      = google_secret_manager_secret.ssl_cert[0].id
   secret_data = var.ssl_cert
 }
 
 resource "google_secret_manager_secret" "ssl_key" {
+  count     = local.use_byo_cert ? 1 : 0
   secret_id = "${var.service_name}-ssl-key"
   labels    = local.labels
 
@@ -110,25 +153,31 @@ resource "google_secret_manager_secret" "ssl_key" {
 }
 
 resource "google_secret_manager_secret_version" "ssl_key" {
-  secret      = google_secret_manager_secret.ssl_key.id
+  count       = local.use_byo_cert ? 1 : 0
+  secret      = google_secret_manager_secret.ssl_key[0].id
   secret_data = var.ssl_key
 }
 
-# ── IAM: Grant Cloud Run service account access to secrets ───────────
+# ── IAM: grant secret access to the identities that resolve them ─────
 
+# google_project_service_identity requires the google-beta provider.
 resource "google_project_service_identity" "cloud_run" {
-  provider = google
+  provider = google-beta
   project  = var.project_id
   service  = "run.googleapis.com"
 }
 
 locals {
-  secret_ids = [
-    google_secret_manager_secret.api_token.secret_id,
-    google_secret_manager_secret.socket_yml.secret_id,
-    google_secret_manager_secret.ssl_cert.secret_id,
-    google_secret_manager_secret.ssl_key.secret_id,
-  ]
+  secret_ids = concat(
+    [
+      google_secret_manager_secret.api_token.secret_id,
+      google_secret_manager_secret.socket_yml.secret_id,
+    ],
+    local.use_byo_cert ? [
+      google_secret_manager_secret.ssl_cert[0].secret_id,
+      google_secret_manager_secret.ssl_key[0].secret_id,
+    ] : [],
+  )
 }
 
 resource "google_secret_manager_secret_iam_member" "cloud_run_access" {
@@ -138,16 +187,27 @@ resource "google_secret_manager_secret_iam_member" "cloud_run_access" {
   member    = "serviceAccount:${google_project_service_identity.cloud_run.email}"
 }
 
+# Secret volumes and secret env vars are resolved with the revision's runtime
+# service account. Without this grant, deploys fail in projects that do not
+# hand the default compute SA broad legacy roles.
+resource "google_secret_manager_secret_iam_member" "runtime_sa_access" {
+  for_each  = toset(local.secret_ids)
+  secret_id = each.value
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${local.runtime_service_account}"
+}
+
 # ── Cloud Run v2 service ─────────────────────────────────────────────
 
 resource "google_cloud_run_v2_service" "firewall" {
   name     = var.service_name
   location = var.region
   labels   = local.labels
-  ingress  = "INGRESS_TRAFFIC_INTERNAL_ONLY"
+  ingress  = var.ingress
 
   template {
-    labels = local.labels
+    labels          = local.labels
+    service_account = var.service_account != "" ? var.service_account : null
 
     scaling {
       min_instance_count = var.min_instances
@@ -182,26 +242,32 @@ resource "google_cloud_run_v2_service" "firewall" {
       }
     }
 
-    volumes {
-      name = "ssl-cert"
-      secret {
-        secret       = google_secret_manager_secret.ssl_cert.secret_id
-        default_mode = 292
-        items {
-          version = "latest"
-          path    = "server-cert.pem"
+    dynamic "volumes" {
+      for_each = local.use_byo_cert ? [1] : []
+      content {
+        name = "ssl-cert"
+        secret {
+          secret       = google_secret_manager_secret.ssl_cert[0].secret_id
+          default_mode = 292
+          items {
+            version = "latest"
+            path    = "server-cert.pem"
+          }
         }
       }
     }
 
-    volumes {
-      name = "ssl-key"
-      secret {
-        secret       = google_secret_manager_secret.ssl_key.secret_id
-        default_mode = 256 # 0400
-        items {
-          version = "latest"
-          path    = "server-key.pem"
+    dynamic "volumes" {
+      for_each = local.use_byo_cert ? [1] : []
+      content {
+        name = "ssl-key"
+        secret {
+          secret       = google_secret_manager_secret.ssl_key[0].secret_id
+          default_mode = 256 # 0400
+          items {
+            version = "latest"
+            path    = "server-key.pem"
+          }
         }
       }
     }
@@ -266,21 +332,26 @@ resource "google_cloud_run_v2_service" "firewall" {
         mount_path = "/app/socket-yml"
       }
 
-      volume_mounts {
-        name       = "ssl-cert"
-        mount_path = "/etc/nginx/ssl/cert"
+      dynamic "volume_mounts" {
+        for_each = local.use_byo_cert ? [1] : []
+        content {
+          name       = "ssl-cert"
+          mount_path = "/etc/nginx/ssl/cert"
+        }
       }
 
-      volume_mounts {
-        name       = "ssl-key"
-        mount_path = "/etc/nginx/ssl/key"
+      dynamic "volume_mounts" {
+        for_each = local.use_byo_cert ? [1] : []
+        content {
+          name       = "ssl-key"
+          mount_path = "/etc/nginx/ssl/key"
+        }
       }
 
       # ── Health checks ──────────────────────────────────────────────
-      # Cloud Run v2 probes. The firewall health check is on port 8443
-      # over HTTPS, but Cloud Run probes only support HTTP and TCP.
-      # Use TCP liveness on the serving port, and an HTTP startup probe
-      # on port 8080 if available, or TCP on 8443.
+      # /health is served on the HTTP listener (8080). The TCP startup
+      # probe watches the HTTPS listener (8443) purely as a
+      # process-is-up signal; Cloud Run only routes traffic to 8080.
 
       startup_probe {
         tcp_socket {
@@ -307,10 +378,14 @@ resource "google_cloud_run_v2_service" "firewall" {
 
   depends_on = [
     google_secret_manager_secret_iam_member.cloud_run_access,
+    google_secret_manager_secret_iam_member.runtime_sa_access,
   ]
 }
 
 # ── IAM: restrict invocation to specified members ────────────────────
+# Package managers cannot attach GCP identity tokens, so real client
+# traffic needs "allUsers" here, with reachability controlled by the
+# ingress setting (and your VPC) rather than by request auth.
 
 resource "google_cloud_run_v2_service_iam_member" "invokers" {
   for_each = toset(var.invoker_members)

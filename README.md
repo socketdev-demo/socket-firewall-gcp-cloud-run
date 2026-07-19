@@ -4,9 +4,9 @@ Terraform template for deploying the [Socket Registry Firewall](https://github.c
 
 ## What it provisions
 
-- Cloud Run v2 service (internal-only ingress)
-- Secret Manager secrets for API token, socket.yml, and SSL certificates
-- IAM bindings for Cloud Run to access secrets
+- Cloud Run v2 service (internal-only ingress by default, configurable)
+- Secret Manager secrets for the API token, generated socket.yml, and optional SSL certificates
+- IAM bindings so both the Cloud Run service agent and the revision's runtime service account can read the secrets
 - VPC networking (connector or Direct VPC egress)
 - Instance auto-scaling
 
@@ -17,7 +17,6 @@ Terraform template for deploying the [Socket Registry Firewall](https://github.c
 - A GCP project with Cloud Run and Secret Manager APIs enabled
 - A VPC network (for internal-only access)
 - A Socket.dev API token ([create one here](https://socket.dev/dashboard/org/settings/api-tokens)) with `packages` and `entitlements:list` scopes
-- SSL certificate and private key files
 
 ## Usage
 
@@ -37,10 +36,13 @@ See `variables.tf` for all configurable inputs with descriptions and defaults.
 Key variables:
 - `project_id` - GCP project ID (required)
 - `socket_api_token` - Socket.dev API token (required, pass via `TF_VAR_socket_api_token`)
-- `domain` - Hostname for path-based routing (required)
+- `domain` - Hostname for path-based routing (required, single hostname)
 - `registries` - Map of registry name to upstream URL (default: npm only)
-- `ssl_cert` / `ssl_key` - SSL certificate PEM content (required)
+- `ingress` - Cloud Run ingress (default: internal only; set `INGRESS_TRAFFIC_ALL` for an off-VPC pilot)
+- `invoker_members` - IAM members allowed to invoke the service (package clients need `allUsers`)
+- `webhook_url` - Optional endpoint that receives a JSON event per blocked package
 - `socket_fail_open` - Allow requests when Socket API is unreachable (default: true)
+- `ssl_cert` / `ssl_key` - Optional; Cloud Run terminates TLS, so the container's HTTPS listener normally uses the image's bundled cert
 - `min_instances` / `max_instances` - Scaling bounds (default: 1 / 10)
 - `cpu` / `memory` - Container resources (default: 1 / 512Mi)
 
@@ -52,6 +54,7 @@ The `registries` variable controls path-based routing. Each entry creates a rout
 registries = {
   npm  = "https://registry.npmjs.org"
   pypi = "https://pypi.org"
+  go   = "https://proxy.golang.org"
 }
 ```
 
@@ -67,7 +70,14 @@ Configure pip:
 pip install --index-url https://registry.company.com/pypi/simple/ <package>
 ```
 
-The `domain` variable must match the hostname that clients send in the Host header. If you use a custom DNS name (e.g., `registry.company.com`), set `domain` to that. If you use the Cloud Run URL directly, set `domain` to the hostname portion of the URL from `terraform output service_url`.
+The `domain` variable must match the hostname that clients send in the Host header, and it must be a **single hostname**. The firewall rewrites registry URLs inside npm metadata responses to this value; a value with multiple space-separated tokens produces invalid tarball URLs and breaks `npm install`. If you use a custom DNS name (e.g., `registry.company.com`), set `domain` to that. If you use the Cloud Run URL directly, set `domain` to the hostname portion of the URL from `terraform output service_url` and re-apply.
+
+## Reaching the service
+
+Cloud Run enforces IAM on every request, and package managers cannot attach GCP identity tokens. For real client traffic:
+
+- Set `invoker_members = ["allUsers"]`
+- Control reachability with `ingress` and your network instead: `INGRESS_TRAFFIC_INTERNAL_ONLY` limits the service to your VPC (developers reach it over VPN); `INGRESS_TRAFFIC_ALL` exposes the run.app URL, which is acceptable for a short pilot with a small test group
 
 ## Outputs
 
@@ -77,33 +87,40 @@ The `domain` variable must match the hostname that clients send in the Host head
 
 ## Verify the deployment
 
-The service uses internal-only ingress, so test from a VM in the VPC or use `gcloud run services proxy`.
+For a pilot with `ingress = "INGRESS_TRAFFIC_ALL"` and `invoker_members = ["allUsers"]`, set `domain` to the service hostname from `terraform output service_url`, apply, and test directly:
 
 ```bash
-# Proxy the service locally
-gcloud run services proxy socket-registry-firewall --region us-central1
+URL=$(terraform output -raw service_url)
 
 # Health check — should include "path-routing" in the response
-curl -s http://localhost:8080/health
+curl -s $URL/health
 # Expected: SocketFirewall/x.x.x - Health OK - path-routing (...)
 
 # Test a safe package
-npm install lodash --registry http://localhost:8080/npm
+npm install lodash --registry $URL/npm
 
 # Test a blocked package
 # IMPORTANT: clear npm cache first, or cached tarballs bypass the firewall
 npm cache clean --force
-npm install peacenotwar@9.1.3 --registry http://localhost:8080/npm --prefer-online
+npm install peacenotwar@9.1.3 --registry $URL/npm --prefer-online
 # Expected: E403 "Blocked by Security Policy"
 ```
+
+With internal-only ingress, run the same checks from a VM inside the VPC using your custom DNS name. `gcloud run services proxy` is not suitable for verifying package installs: clients reach the proxy as `localhost`, which will not match `domain`, and metadata URL rewriting will not point back at the proxy.
 
 ## Troubleshooting
 
 **Container crashes on startup**
-Check Cloud Run logs: `gcloud run services logs read socket-registry-firewall --region us-central1 --limit 50`. Common causes: missing or invalid SSL certificates, malformed socket.yml (check `terraform output` to verify secrets were created).
+Check Cloud Run logs: `gcloud run services logs read socket-registry-firewall --region us-central1 --limit 50`. Common causes: malformed socket.yml, or invalid SSL certificate content when `ssl_cert`/`ssl_key` are set (check `terraform output` to verify secrets were created).
+
+**403 from Cloud Run before reaching the firewall**
+The caller is not in `invoker_members`. Package managers cannot authenticate to Cloud Run; grant `allUsers` and restrict reachability with `ingress`.
 
 **404 errors on package requests**
 The `domain` variable must match the Host header clients send. If using the Cloud Run URL, extract just the hostname (without `https://`). If using a custom domain, make sure DNS points to the Cloud Run service.
+
+**npm install fails fetching tarballs with invalid URLs**
+`domain` contains more than one hostname token. Set it to exactly one hostname and re-apply.
 
 **Packages install but are not scanned**
 Verify your API token has the `packages` and `entitlements:list` scopes. With `socket_fail_open = true` (the default), invalid or missing tokens silently pass all packages through without scanning. Check Cloud Run logs for `Firewall access validation failed` or `401` errors.
@@ -113,7 +130,7 @@ If you change secrets outside Terraform, the next `terraform apply` may show a d
 
 ## Notes
 
-Cloud Run mounts secret volumes as directories, not individual files. The template sets the `CONFIG_FILE` env var so the firewall reads `socket.yml` from the correct mounted path. SSL certificate paths in the generated socket.yml reference `/etc/nginx/ssl/cert/server-cert.pem` and `/etc/nginx/ssl/key/server-key.pem`.
+Cloud Run mounts secret volumes as directories, not individual files. The template sets the `CONFIG_FILE` env var so the firewall reads `socket.yml` from the correct mounted path. When `ssl_cert`/`ssl_key` are provided, the generated socket.yml references them at `/etc/nginx/ssl/cert/server-cert.pem` and `/etc/nginx/ssl/key/server-key.pem`.
 
 ## Other deployment options
 
